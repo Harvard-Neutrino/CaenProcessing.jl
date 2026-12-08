@@ -3,6 +3,9 @@
 const VOLTS_PER_ADC = 2u"V" / 2^14
 const TIME_PER_SAMPLE = 2u"ns"
 const TIME_PER_CLOCK_CYCLE = 8ns #125 mHz clock cycle
+# trigger time tag: 31-bit tick counter, with bit 31 an overflow flag
+const TTT_MASK = 0x7fffffff
+const TTT_PERIOD = 2.0^31
 const R_LOAD = 50u"Ω" # load resistor
 
 #const n_samples = 1000
@@ -53,14 +56,19 @@ function read_next_trigger!( io, waveform::AbstractArray{Int16},
         # channel = header[4]
         event_counter = header[5]
 
-        trigger_time_tag = header[6]
-        # problem: the digitizer saves "trigger_time_tag" as UInt32, which will overflow w/o warning.
-        # to solve this, check if the time since prev. trigger is of the same order of mag. as typemax( Int32 ) ≃ 2e9
-        t = convert(Float64, trigger_time_tag) + num_overflows[1] * typemax(Int32)
-        # and then increment
-        if ( trigger_time[1] - t ) > 2e9
+        # The trigger time tag is a 31-bit counter of TIME_PER_CLOCK_CYCLE ticks,
+        # so it rolls over every 2^31 ticks (~17.2 s). Bit 31 is an overflow flag
+        # that latches on at the first rollover, so it is masked off here. A
+        # rollover shows up as the tag going backwards, whatever the true gap
+        # since the previous trigger was. (Comparing against a fixed backwards
+        # jump, as this used to, misses rollovers whenever that gap is longer
+        # than ~1.2 s, which happens in low-rate runs.) A gap longer than a
+        # whole period cannot be detected from the tag alone.
+        trigger_time_tag = header[6] & TTT_MASK
+        t = convert(Float64, trigger_time_tag) + num_overflows[1] * TTT_PERIOD
+        if t < trigger_time[1]
             num_overflows[1] += 1
-            t += typemax(Int32)
+            t += TTT_PERIOD
         end
 
         # if length(waveform) != event_size
@@ -93,7 +101,7 @@ function instantiate_data_vecs( n_samples )
 
     w = Vector{T_DATA}(undef, n_samples)
     event_id = Vector{T_HEADER}( undef, 1 )
-    trigger_time = Vector{Float64}( undef, 1 )
+    trigger_time = [ 0.0 ]   # previous trigger's tick count, for rollover detection
     num_overflows = [0]
 
     return w, event_id, trigger_time, num_overflows
